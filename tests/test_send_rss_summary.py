@@ -87,7 +87,13 @@ def test_on_load_schedules_daily_summary(monkeypatch, caplog) -> None:
     func, trigger, kwargs = scheduler.jobs[0]
     assert func == plugin.send_rss_summary
     assert trigger == "cron"
-    assert kwargs == {"hour": 6, "minute": 0}
+    assert kwargs == {
+        "hour": 6,
+        "minute": 0,
+        "misfire_grace_time": 300,
+        "coalesce": True,
+        "max_instances": 1,
+    }
     assert "已加载" in caplog.text
 
 
@@ -107,29 +113,56 @@ def test_on_close_shuts_down_scheduler(monkeypatch, caplog) -> None:
 def test_send_rss_summary_sends_generated_file(monkeypatch) -> None:
     plugin = _plugin({"target_id": 321})
     summary_path = Path("/tmp/summary.md")
-    config = object()
-    calls: list[object] = []
+    config = SimpleNamespace(source=None, save_path="output")
+    calls: list[tuple[object, dict[str, object]]] = []
 
     monkeypatch.setattr(rss_module.rssfetch, "load_config", lambda path: config)
 
-    async def fake_run(received: object) -> SimpleNamespace:
-        calls.append(received)
+    async def fake_run(received: object, **kwargs: object) -> SimpleNamespace:
+        calls.append((received, kwargs))
         return SimpleNamespace(summary_path=summary_path)
 
     monkeypatch.setattr(rss_module.rssfetch, "run", fake_run)
 
     asyncio.run(plugin.send_rss_summary())
 
-    assert calls == [config]
+    assert calls == [
+        (
+            config,
+            {
+                "fetch_timeout": rss_module.FETCH_TIMEOUT_SECONDS,
+                "llm_timeout": rss_module.LLM_TIMEOUT_SECONDS,
+            },
+        )
+    ]
     assert plugin.api.qq.files == [(321, str(summary_path))]  # type: ignore[union-attr]
+
+
+def test_send_rss_summary_resolves_relative_save_path(monkeypatch) -> None:
+    plugin = _plugin({"target_id": 321})
+    config = SimpleNamespace(source=Path("/tmp/plugin/config.yaml"), save_path="output")
+
+    monkeypatch.setattr(rss_module.rssfetch, "load_config", lambda path: config)
+
+    async def fake_run(received: object, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(summary_path=Path("/tmp/summary.md"))
+
+    monkeypatch.setattr(rss_module.rssfetch, "run", fake_run)
+
+    asyncio.run(plugin.send_rss_summary())
+
+    assert config.save_path == "/tmp/plugin/output"
 
 
 def test_send_rss_summary_logs_when_generation_fails(monkeypatch, caplog) -> None:
     plugin = _plugin({"target_id": 321})
+    monkeypatch.setattr(rss_module, "SUMMARY_RETRY_DELAY_SECONDS", 0)
 
     monkeypatch.setattr(rss_module.rssfetch, "load_config", lambda path: object())
+    calls: list[object] = []
 
-    async def fake_run(received: object) -> SimpleNamespace:
+    async def fake_run(received: object, **kwargs: object) -> SimpleNamespace:
+        calls.append(received)
         return SimpleNamespace(summary_path=None)
 
     monkeypatch.setattr(rss_module.rssfetch, "run", fake_run)
@@ -137,5 +170,54 @@ def test_send_rss_summary_logs_when_generation_fails(monkeypatch, caplog) -> Non
     with caplog.at_level("ERROR"):
         asyncio.run(plugin.send_rss_summary())
 
+    assert len(calls) == rss_module.SUMMARY_MAX_ATTEMPTS
     assert "RSS 摘要生成失败" in caplog.text
+    assert plugin.api.qq.files == []  # type: ignore[union-attr]
+
+
+def test_send_rss_summary_retries_after_failure(monkeypatch, caplog) -> None:
+    plugin = _plugin({"target_id": 321})
+    summary_path = Path("/tmp/summary.md")
+    monkeypatch.setattr(rss_module, "SUMMARY_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(rss_module.rssfetch, "load_config", lambda path: object())
+    attempts = 0
+
+    async def fake_run(received: object, **kwargs: object) -> SimpleNamespace:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("temporary network error")
+        return SimpleNamespace(summary_path=summary_path)
+
+    monkeypatch.setattr(rss_module.rssfetch, "run", fake_run)
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(plugin.send_rss_summary())
+
+    assert attempts == 2
+    assert "temporary network error" in caplog.text
+    assert plugin.api.qq.files == [(321, str(summary_path))]  # type: ignore[union-attr]
+
+
+def test_send_rss_summary_retries_after_timeout(monkeypatch, caplog) -> None:
+    plugin = _plugin({"target_id": 321})
+    monkeypatch.setattr(rss_module, "SUMMARY_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(rss_module, "SUMMARY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(rss_module, "SUMMARY_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(rss_module.rssfetch, "load_config", lambda path: object())
+    attempts = 0
+
+    async def fake_run(received: object, **kwargs: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(rss_module.rssfetch, "run", fake_run)
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(plugin.send_rss_summary())
+
+    assert attempts == 2
+    assert "RSS 摘要生成超时" in caplog.text
+    assert "已重试 2 次" in caplog.text
     assert plugin.api.qq.files == []  # type: ignore[union-attr]
